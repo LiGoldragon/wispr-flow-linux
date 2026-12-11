@@ -92,7 +92,7 @@ JS
 # =============================================================================
 
 @test "helper-env: preserves the Wayland session for the real helper spawn" {
-	# 1.6.774 factors telemetry-only helper env construction into N().  Execute
+	# 1.6.1337 factors telemetry-only helper env construction into a factory.  Execute
 	# the patched fixture rather than merely inspecting its source: the helper
 	# spawn must inherit the session display variables it needs for native
 	# Wayland injection.
@@ -326,11 +326,18 @@ JS
 # =============================================================================
 
 write_single_instance_fixture() {
+	# The 1.6.1337 entry closure takes the lock and exits a losing launch
+	# before the application module is required.  The fake process.exit and
+	# app.exit throw, as the real ones end the process.
 	cat > "$FIX" <<'JS'
 const calls=[];const n=()=>({warn:m=>calls.push(m)});
-const e={app:{requestSingleInstanceLock:()=>!1,quit:()=>calls.push("quit"),exit:c=>calls.push("exit:"+c)}};
-(()=>{let t;if(t=!0,!e.app.requestSingleInstanceLock())return n().warn("App is already running, quitting"),void e.app.quit();calls.push("startup")})(),console.log(calls.join(","));
+const process={platform:"@PLATFORM@",exit:c=>{calls.push("process.exit:"+c);throw 0}};
+const e={app:{requestSingleInstanceLock:()=>!1,exit:c=>{calls.push("exit:"+c);throw 0}}};
+const s=m=>calls.push("require:"+m);
+try{(()=>{e.app.requestSingleInstanceLock()||(n().warn("App is already running, exiting"),process.exit(0)),s(28341)})()}catch(_){}
+console.log(calls.join(","));
 JS
+	sed -i "s/@PLATFORM@/${1:-linux}/" "$FIX"
 }
 
 @test "single-instance: losing launch exits at the lock check on linux" {
@@ -338,11 +345,21 @@ JS
 	run bash "$PATCH_DIR/linux-single-instance.sh" "$FIX"
 	[[ "$status" -eq 0 ]]
 	grep -q 'WISPR_LINUX_SINGLE_INSTANCE_EXIT' "$FIX"
-	grep -qF 'void("linux"===process.platform?e.app.exit(0):e.app.quit())' "$FIX"
+	grep -qF '"linux"===process.platform?e.app.exit(0):process.exit(0))' "$FIX"
 	node_check "$FIX"
 	if command -v node >/dev/null; then
 		run node "$FIX"
-		[[ "$output" == "App is already running, quitting,exit:0" ]]
+		[[ "$output" == "App is already running, exiting,exit:0" ]]
+	fi
+}
+
+@test "single-instance: other platforms keep the vendor process.exit" {
+	write_single_instance_fixture darwin
+	run bash "$PATCH_DIR/linux-single-instance.sh" "$FIX"
+	[[ "$status" -eq 0 ]]
+	if command -v node >/dev/null; then
+		run node "$FIX"
+		[[ "$output" == "App is already running, exiting,process.exit:0" ]]
 	fi
 }
 
@@ -355,6 +372,16 @@ JS
 @test "single-instance: bails non-zero when the lock guard is absent" {
 	cat > "$FIX" <<'JS'
 const e={app:{quit(){}}};e.app.quit();
+JS
+	run bash "$PATCH_DIR/linux-single-instance.sh" "$FIX"
+	[[ "$status" -ne 0 ]]
+	! grep -q 'WISPR_LINUX_SINGLE_INSTANCE_EXIT' "$FIX"
+}
+
+@test "single-instance: bails non-zero on the 1.6.774 quit-after-return guard" {
+	cat > "$FIX" <<'JS'
+const n=()=>({warn(){}});const e={app:{requestSingleInstanceLock:()=>!1,quit(){}}};
+(()=>{if(!e.app.requestSingleInstanceLock())return n().warn("App is already running, quitting"),void e.app.quit()})();
 JS
 	run bash "$PATCH_DIR/linux-single-instance.sh" "$FIX"
 	[[ "$status" -ne 0 ]]

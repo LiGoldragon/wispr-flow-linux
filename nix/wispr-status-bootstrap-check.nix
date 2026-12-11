@@ -57,40 +57,41 @@ runCommand "wispr-flow-status-bootstrap"
       try {
       const mainPath = process.env.WISPR_STATUS_MAIN;
       const source = fs.readFileSync(mainPath, "utf8");
-      const start = source.indexOf("e.app.whenReady().then(()=>{");
-      const end = source.indexOf(",(0,Hn.xS)()", start);
-      assert.ok(start >= 0 && end > start, "missing executable main startup path");
+      // The minified local aliases (electron, logger, dictation state, status
+      // enum, dictation controls) change every Wispr release; each is read
+      // back out of the patched source, so this check drives the packaged code
+      // with whatever names the signed payload uses.
+      const unique = (regex, label) => {
+        const matches = [...source.matchAll(new RegExp(regex, "g"))];
+        assert.equal(matches.length, 1, `one $${label} in the packaged main bundle`);
+        return matches[0];
+      };
+      const startMatch = unique(
+        String.raw`([\w$]+)\.app\.whenReady\(\)\.then\(\(\)=>\{if\("linux"===process\.platform\)try\{`,
+        "main startup path");
+      const bootstrapMarker = "/*WISPR_LINUX_STATUS_BRIDGE WISPR_LINUX_STATUS_BOOTSTRAP*/";
+      const start = startMatch.index;
+      const end = source.indexOf(bootstrapMarker, start);
+      assert.ok(end > start, "missing executable main startup path");
+      const mainBootstrap = source.slice(start, end + bootstrapMarker.length);
+      const electronAlias = startMatch[1];
+      const loggerAlias = unique(
+        String.raw`catch\(e\)\{([\w$]+)\(\)\.error\("Wispr status bridge startup failed"`,
+        "bootstrap logger")[1];
+      const stateAlias = unique(
+        String.raw`hands_free:!!([\w$]+)\.ZZ\.isLocked`, "bootstrap state alias")[1];
 
       const controlCalls = [];
+      const states = { Idle: "idle", Dismissed: "dismissed", Listening: "listening" };
+      const mainState = { ZZ: { status: states.Idle, isLocked: false } };
       const mainContext = {
         Promise,
-        S: { ZZ: { status: "Idle", isLocked: false } },
-        c: {
-          _W: { Idle: "Idle", Dismissed: "Dismissed", Listening: "Listening" },
-          SB: { Deeplink: "wispr-flow:" },
-        },
-        e: { app: { whenReady: () => Promise.resolve() } },
-        n: () => ({ error: () => {}, warn: () => {} }),
         process: { platform: "linux", resourcesPath: process.env.WISPR_STATUS_RESOURCES },
         require: Module.createRequire(mainPath),
+        [stateAlias]: mainState,
+        [electronAlias]: { app: { whenReady: () => Promise.resolve() } },
+        [loggerAlias]: () => ({ error: () => {}, warn: () => {} }),
       };
-      mainContext.z = {
-        Qw: async () => {
-          controlCalls.push("start");
-          mainContext.S.ZZ.isLocked = true;
-          mainContext.__wisprStatusBridge.publish(
-            mainContext.__wisprStatusSnapshot(mainContext.S.ZZ.status),
-          );
-        },
-        US: async () => {
-          controlCalls.push("stop");
-          mainContext.S.ZZ.isLocked = false;
-          mainContext.__wisprStatusBridge.publish(
-            mainContext.__wisprStatusSnapshot(mainContext.S.ZZ.status),
-          );
-        },
-      };
-      vm.createContext(mainContext);
       const controlBegin = "/*WISPR_LINUX_STATUS_CONTROL_BEGIN*/";
       const controlEnd = "/*WISPR_LINUX_STATUS_CONTROL_END*/";
       assert.equal(source.split(controlBegin).length - 1, 1,
@@ -101,13 +102,44 @@ runCommand "wispr-flow-status-bootstrap"
         source.indexOf(controlBegin) + controlBegin.length,
         source.indexOf(controlEnd),
       );
+      // The aliases the control hook uses, read back out of the hook itself.
+      const controlAliases = hook => {
+        const match = hook.match(String.raw`const e=([\w$]+)\.ZZ\.status;if\(e===([\w$]+)\._W\.Idle`);
+        const control = hook.match(String.raw`\(0,([\w$]+)\.Qw\)`);
+        assert.ok(match && control, "control hook aliases");
+        return { state: match[1], states: match[2], controls: control[1] };
+      };
+      const hookAliases = controlAliases(controlRegistration);
+      assert.equal(hookAliases.state, stateAlias,
+        "control hook and bootstrap read one dictation state");
+      const makeControls = (calls, state, publish) => ({
+        Qw: async () => {
+          calls.push("start");
+          state.ZZ.isLocked = true;
+          publish();
+        },
+        US: async () => {
+          calls.push("stop");
+          state.ZZ.isLocked = false;
+          publish();
+        },
+      });
+      mainContext[hookAliases.states] = {
+        _W: states,
+        SB: { Deeplink: "deeplink" },
+      };
+      mainContext[hookAliases.controls] = makeControls(controlCalls, mainState, () =>
+        mainContext.__wisprStatusBridge.publish(
+          mainContext.__wisprStatusSnapshot(mainState.ZZ.status),
+        ));
+      vm.createContext(mainContext);
       // The application reaches this real hands-free path before Electron
       // readiness. It must retain the action for bootstrap instead of losing it
       // through an optional chain while the bridge does not yet exist.
       vm.runInContext(controlRegistration, mainContext);
       assert.equal(typeof mainContext.__wisprStatusToggleHandsFree, "function",
         "packaged hands-free path did not retain its control action");
-      await vm.runInContext(source.slice(start, end), mainContext);
+      await vm.runInContext(mainBootstrap, mainContext);
       bridge = mainContext.__wisprStatusBridge;
       assert.ok(bridge, "main initialization did not start the bridge");
       await bridge.ready;
@@ -124,7 +156,7 @@ runCommand "wispr-flow-status-bootstrap"
         ok: true,
         hands_free: true,
       });
-      mainContext.S.ZZ.status = "Listening";
+      mainState.ZZ.status = states.Listening;
       const stopReply = await requestControl("packaged-bootstrap-stop");
       assert.deepEqual({ ...stopReply }, {
         contract: "com.criomos.wispr.status.v2",
@@ -147,6 +179,7 @@ runCommand "wispr-flow-status-bootstrap"
       let RecorderProcessor;
       const workletContext = {
         AudioWorkletProcessor,
+        currentFrame: 0,
         Float32Array,
         Uint16Array,
         Set,
@@ -279,27 +312,27 @@ runCommand "wispr-flow-status-bootstrap"
       const calls = [];
       const publications = [];
       let toggle;
+      const hookStates = { ...states, Processing: "processing", Error: "error" };
+      const hookState = { ZZ: { status: hookStates.Idle, isLocked: false } };
+      const lockAlias = lockExpression.match(
+        String.raw`__wisprStatusSnapshot\(([\w$]+)\.ZZ\.status\)\)$`,
+      );
+      assert.ok(lockAlias, "lock-mode publication state alias");
       const hookContext = {
-        S: { ZZ: { status: "Idle", isLocked: false } },
-        c: {
-          _W: {
-            Idle: "Idle",
-            Dismissed: "Dismissed",
-            Listening: "Listening",
-            Processing: "Processing",
-            Error: "Error",
-          },
-          SB: { Deeplink: "wispr-flow:" },
-        },
-        z: {
+        [hookAliases.state]: hookState,
+        [hookAliases.states]: { _W: hookStates, SB: { Deeplink: "deeplink" } },
+        // The hook's own start/stop stubs do not touch the lock here.
+        [hookAliases.controls]: {
           Qw: async () => calls.push("start"),
           US: async () => calls.push("stop"),
         },
-        e: true,
       };
+      assert.ok(!(lockAlias[1] in hookContext) || lockAlias[1] === hookAliases.state,
+        "lock-mode publication alias collides with a control hook alias");
+      hookContext[lockAlias[1]] = hookState;
       hookContext.__wisprStatusSnapshot = state => ({
         state,
-        hands_free: hookContext.S.ZZ.isLocked,
+        hands_free: hookState.ZZ.isLocked,
       });
       hookContext.__wisprStatusBridge = {
         setToggleHandsFree: fn => { toggle = fn; },
@@ -311,24 +344,24 @@ runCommand "wispr-flow-status-bootstrap"
         "signed payload did not register its control hook");
 
       for (const [state, locked, action, handsFree] of [
-        ["Idle", false, "start", true],
-        ["Dismissed", false, "start", true],
-        ["Listening", true, "stop", false],
+        [hookStates.Idle, false, "start", true],
+        [hookStates.Dismissed, false, "start", true],
+        [hookStates.Listening, true, "stop", false],
       ]) {
         calls.length = 0;
-        hookContext.S.ZZ.status = state;
-        hookContext.S.ZZ.isLocked = locked;
+        hookState.ZZ.status = state;
+        hookState.ZZ.isLocked = locked;
         assert.deepEqual({ ...await toggle() }, { hands_free: handsFree });
         assert.deepEqual(calls, [action]);
       }
       for (const [state, locked] of [
-        ["Listening", false],
-        ["Processing", true],
-        ["Error", true],
+        [hookStates.Listening, false],
+        [hookStates.Processing, true],
+        [hookStates.Error, true],
       ]) {
         calls.length = 0;
-        hookContext.S.ZZ.status = state;
-        hookContext.S.ZZ.isLocked = locked;
+        hookState.ZZ.status = state;
+        hookState.ZZ.isLocked = locked;
         assert.deepEqual({ ...await toggle() }, {
           ok: false,
           error: "not_toggleable",
@@ -337,7 +370,7 @@ runCommand "wispr-flow-status-bootstrap"
       }
       vm.runInContext(lockExpression, hookContext);
       assert.deepEqual({ ...publications.pop() }, {
-        state: "Error",
+        state: hookStates.Error,
         hands_free: true,
       });
       } finally {

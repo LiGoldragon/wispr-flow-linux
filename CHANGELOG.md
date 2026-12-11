@@ -36,6 +36,12 @@ Flow app version is tracked separately by the `+wispr{X.Y.Z}` suffix.
   time; `electron_42` is end-of-life and insecure there. `node_sqlite3` is
   N-API and stays a pinned prebuilt. The non-Nix release scripts still target
   Electron 42.
+- Nix package `1.6.1337+criomos.13` moves the installer pin to Wispr Flow
+  `1.6.1337` (the `1.6.774` installer is no longer served). The helper-resolver,
+  mac-gates, helper-env, window-frame and deep-link patches take upstream's
+  re-anchored versions; the single-instance, status-bridge and recorder-worklet
+  patches are re-anchored to the `1.6.1337` bundle, reading the minified local
+  names back out of their anchors instead of hard-coding them.
 
 ### Fixed
 

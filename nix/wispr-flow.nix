@@ -16,11 +16,16 @@
 }:
 let
   pname = "wispr-flow";
-  version = "1.6.774+criomos.12";
-  installerSha256 = "fd30ef74f10348241e4a64ab4fc6619084ec5b7108cdc6444c3c290620861beb";
+  # The installer pin is data, in installer.json: Wispr's version, the URL
+  # Wispr serves it at, and the SHA-256 Wispr publishes for it in
+  # https://dl.wisprflow.com/wispr-flow/win32/latest.json.  Wispr removes
+  # older installers from its server, so a pin is moved when its URL is gone.
+  installer = lib.importJSON ./installer.json;
+  version = "${installer.version}+criomos.13";
+  installerSha256 = installer.sha256;
 
   #============================================================================
-  # Source: the official, immutable Wispr Flow Windows installer (Squirrel .exe).
+  # Source: the official Wispr Flow Windows installer (Squirrel .exe).
   #
   # The package owns its installer.  No caller can override it with unverified
   # local bytes, which keeps the exact audited payload in the package closure.
@@ -31,8 +36,7 @@ let
   # rustPlatform below, so one .exe drives both outputs.
   #============================================================================
   src = fetchurl {
-    url = "https://dl.wisprflow.com/wispr-flow/win32/x64/Wispr%20Flow%20Setup-v1.6.774.exe";
-    hash = "sha256-/TDvdPEDSCQeSmSrT8ZhkITsW3EIzcZETDwpBiCGG+s=";
+    inherit (installer) url sha256;
   };
 
   # Repo root, used to reach scripts/ from the build.

@@ -3,26 +3,31 @@
 # linux-single-instance.sh -- make a second Wispr Flow launch on Linux stop at
 # the single-instance check instead of starting a second app.
 #
-# The main bundle checks the Electron single-instance lock while the module is
-# still being evaluated, before the app is ready:
+# The main bundle takes the Electron single-instance lock in its entry closure,
+# before the application module is required, and exits a losing launch there.
+# Wispr Flow 1.6.1337:
 #
-#   if(...,!e.app.requestSingleInstanceLock())
-#     return n().warn("App is already running, quitting"),void e.app.quit();
+#   e.app.requestSingleInstanceLock()||(n().warn("App is already running, exiting"),process.exit(0)),s(28341)
 #
-# The `return` leaves only the enclosing startup closure; the rest of the main
-# bundle still registers its whenReady handlers, and app.quit() is
-# asynchronous, so the losing instance goes on to open the SQLite database,
-# run migrations and claim the status-bridge socket. On Linux that second app
-# dies in a node-addon-api fatal (SIGABRT, exit 134) or fails the bridge
-# reclaim guard.
+# Until 1.6.774 the same check was `return n().warn("App is already running,
+# quitting"),void e.app.quit()`: a return from the enclosing startup closure
+# followed by an asynchronous app.quit(), so the losing instance went on to
+# open the SQLite database, run migrations and claim the status-bridge socket,
+# and on Linux died in a node-addon-api fatal (SIGABRT, exit 134).  This patch
+# first replaced that quit with app.exit(0).
+#
+# 1.6.1337 exits at the lock check itself, and the application module (s(28341))
+# is only required after it, so the vendor now gives the behaviour this patch
+# was written for.  The patch stays as a fail-closed witness of that shape and
+# keeps the Linux exit call the fork has always used: app.exit(0) ends the
+# process before the main message loop runs.  Other platforms keep the vendor's
+# process.exit(0).  If the vendor changes the guard again the anchor stops
+# matching and the build fails for a re-audit, never a silent partial change.
 #
 # requestSingleInstanceLock() has already handed this launch's argv to the
 # running instance (its second-instance event), so nothing is left to do.
-# The patch replaces the quit with app.exit(0) on Linux: before the main
-# message loop runs, Electron exits the process at once with status 0, so no
-# later startup code runs. Other platforms keep app.quit().
 #
-# Anchor: the developer string "App is already running, quitting" (unique)
+# Anchor: the developer string "App is already running, exiting" (unique)
 # together with the requestSingleInstanceLock() guard; the minified app and
 # logger names are read back out of the match.
 #
@@ -34,7 +39,7 @@ BUNDLE="${1:-}"
 [[ -n "$BUNDLE" && -f "$BUNDLE" ]] || { echo "ERROR: main bundle required" >&2; exit 1; }
 MARKER="WISPR_LINUX_SINGLE_INSTANCE_EXIT"
 if grep -q "$MARKER" "$BUNDLE"; then
-  grep -qF '"linux"===process.platform?' "$BUNDLE" \
+  grep -qF ".app.exit(0):process.exit(0))/*$MARKER*/" "$BUNDLE" \
     && node --check "$BUNDLE" \
     && { echo "Already patched ($MARKER)"; exit 0; }
   echo 'ERROR: partial single-instance marker set' >&2
@@ -49,21 +54,20 @@ path, marker = sys.argv[1:]
 with io.open(path, encoding="utf-8", errors="surrogateescape") as f: data = f.read()
 
 guard = re.compile(
-    r'!(?P<app>[\w$]+)\.app\.requestSingleInstanceLock\(\)\)'
-    r'return (?P<log>[\w$]+\(\)\.warn\("App is already running, quitting"\)),'
-    r'void (?P=app)\.app\.quit\(\);'
+    r'(?P<head>(?P<app>[\w$]+)\.app\.requestSingleInstanceLock\(\)\|\|'
+    r'\((?P<log>[\w$]+\(\)\.warn\("App is already running, exiting"\)),)'
+    r'process\.exit\(0\)\)'
 )
 matches = list(guard.finditer(data))
 if len(matches) != 1:
     raise SystemExit(
-        "ERROR: expected one single-instance quit guard, "
+        "ERROR: expected one single-instance exit guard, "
         f"found {len(matches)}."
     )
 data = guard.sub(
-    lambda m: '!' + m.group("app") + '.app.requestSingleInstanceLock())'
-    + 'return ' + m.group("log") + ','
-    + 'void("linux"===process.platform?' + m.group("app") + '.app.exit(0):'
-    + m.group("app") + '.app.quit())/*' + marker + '*/;',
+    lambda m: m.group("head")
+    + '"linux"===process.platform?' + m.group("app") + '.app.exit(0):process.exit(0))'
+    + '/*' + marker + '*/',
     data,
     count=1,
 )
@@ -73,7 +77,7 @@ status=$?
 
 if [[ $status -ne 0 ]] \
   || ! grep -q "$MARKER" "$BUNDLE" \
-  || ! grep -qF '"linux"===process.platform?' "$BUNDLE" \
+  || ! grep -qF ".app.exit(0):process.exit(0))/*$MARKER*/" "$BUNDLE" \
   || ! node --check "$BUNDLE"; then
   cp -p "$BEFORE" "$BUNDLE"
   rm -f "$BEFORE"

@@ -52,10 +52,7 @@
           pkgs = pkgsFor system;
           runtimeInputs = pkgs.callPackage ./nix/runtime-inputs.nix { };
           wispr-flow = pkgs.callPackage ./nix/wispr-flow.nix { inherit runtimeInputs; };
-          signedInstaller = pkgs.fetchurl {
-            url = "https://dl.wisprflow.com/wispr-flow/win32/x64/Wispr%20Flow%20Setup-v1.6.774.exe";
-            hash = "sha256-/TDvdPEDSCQeSmSrT8ZhkITsW3EIzcZETDwpBiCGG+s=";
-          };
+          signedInstaller = wispr-flow.src;
         in
         {
           # A real package derivation. It fetches the immutable signed installer
